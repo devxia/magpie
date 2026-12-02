@@ -3,7 +3,9 @@ package library
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/yetone/magpie/internal/mcpauth"
@@ -48,6 +50,73 @@ func TestCheckRenewsMagpiesSignIn(t *testing.T) {
 	m, _ = CheckServers(context.Background(), []string{"neon"}, false)
 	if m["neon"].State != "auth" || f.Refreshed != 2 || len(f.Calls) != calls {
 		t.Fatalf("checked again: %+v, renewed %d", m["neon"], f.Refreshed)
+	}
+}
+
+// Two router calls sent the expired token. Its late 401 must not expire
+// the token the other call has just renewed and is retrying with.
+func TestHubLate401KeepsRenewedSignIn(t *testing.T) {
+	sandbox(t)
+	f := mcpauthtest.New(t)
+	var held atomic.Bool
+	var posts atomic.Int32
+	first, retry := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if held.Load() && r.URL.Path == "/mcp" && r.Method == http.MethodPost {
+			switch posts.Add(1) {
+			case 1: // reply to the first call only once the other has renewed
+				close(first)
+				select {
+				case <-retry:
+				case <-ctx.Done():
+				}
+			case 3: // the other call's retry with the renewed token
+				close(retry)
+				<-ctx.Done()
+			}
+		}
+		f.Server.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	defer cancel()
+	s := &Server{Name: "resend", Transport: "http", URL: srv.URL + "/mcp"}
+	mcpauthtest.SignIn(t, s.Name, s.URL)
+	h, err := dialHTTP(t.Context(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+	f.Revoke()
+	held.Store(true)
+
+	ask := func() <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := h.ask(t.Context(), "tools/list", nil)
+			done <- err
+		}()
+		return done
+	}
+	one := ask()
+	select {
+	case <-first:
+	case err := <-one:
+		t.Fatalf("first call ended before sending its token: %v", err)
+	}
+	two := ask()
+	select {
+	case <-retry:
+	case err := <-two:
+		cancel()
+		<-one
+		t.Fatalf("second call ended before retrying: %v", err)
+	}
+	err = <-one
+	cancel() // release the second call's reply
+	other := <-two
+	if err != nil || other != nil || mcpauth.StatusOf(s.Name, s.URL).Dead || f.RefreshAsked() != 1 {
+		t.Fatalf("overlapping calls: %v, %v (sign-in expired = %t, renewals = %d)", err, other, mcpauth.StatusOf(s.Name, s.URL).Dead, f.RefreshAsked())
 	}
 }
 

@@ -50,6 +50,7 @@ Remote MCP sign-in uses `mcpauth` metadata discovery. When an authorization-serv
 
 ## Constraints and failure behavior
 
+- Each HTTP call handles a 401 for the token it sent. Calls sharing a session can retry with the same renewed token. A 401 on a retry marks the sign-in expired only if the server refused that renewed token and it is still current (`TestHubLate401KeepsRenewedSignIn`).
 - [`mcpauth.renew`](../../internal/mcpauth/mcpauth.go) checks the caller's context before sending a refresh. Once sent, the exchange has its own HTTP timeout and can save the replacement tokens after the caller cancels. This keeps the sign-in usable when a server such as Resend spends the old refresh token before its reply arrives (`TestRenewSavesRotatedTokenAfterCallerCancels`).
 - Off means off: no tool is listed, a call says the router is off, and no server is started (`TestHubMCPOff`, `TestHubToolsAndCalls`).
 - magpie takes out only the `magpie` entry it wrote (`Applied.MCP`). An entry called magpie of the agent's own, or a Library server called magpie, keeps every server's own entry for that agent, said on the page.
