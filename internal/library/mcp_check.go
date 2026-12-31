@@ -1308,7 +1308,6 @@ type httpSession struct {
 	// relay does, and one refused just after it was renewed is a sign-in
 	// that has run out
 	tok              string
-	renewed          bool
 	session, version string
 	// init is initialize's result
 	init json.RawMessage
@@ -1336,16 +1335,18 @@ func newHTTPSession(ctx context.Context, s *Server) (*httpSession, *ServerHealth
 	return c, nil
 }
 
-func (c *httpSession) post(ctx context.Context, body []byte) (*http.Response, error) {
+// post returns the managed token sent in this request. Another call can
+// renew the session's token before this one's response arrives.
+func (c *httpSession) post(ctx context.Context, body []byte) (*http.Response, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.s.URL, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	c.mu.Lock()
 	for k, v := range c.hdr {
 		req.Header[k] = slices.Clone(v)
 	}
-	session, version, params := c.session, c.version, c.params
+	session, version, params, tok := c.session, c.version, c.params, c.tok
 	c.mu.Unlock()
 	if req.Header.Get(gateway.RouterHeader) != "" {
 		// the routers this request's call came through, not the dial's: a
@@ -1364,7 +1365,8 @@ func (c *httpSession) post(ctx context.Context, body []byte) (*http.Response, er
 		req.Header.Set("Mcp-Session-Id", session)
 		req.Header.Set("MCP-Protocol-Version", version)
 	}
-	return checkClient.Do(req)
+	res, err := checkClient.Do(req)
+	return res, tok, err
 }
 
 // answerer POSTs magpie's answer to a request the server made, for the
@@ -1375,7 +1377,7 @@ func (c *httpSession) answerer(ctx context.Context) func(context.Context, []byte
 		dl, _ := sent.Deadline()
 		ctx, cancel := context.WithDeadline(call, dl)
 		defer cancel()
-		res, err := c.post(ctx, b)
+		res, _, err := c.post(ctx, b)
 		if err != nil {
 			return err
 		}
@@ -1394,31 +1396,30 @@ func (c *httpSession) call(ctx context.Context, id int, body []byte) (*rpcMsg, *
 	if md != nil {
 		body = md.body(body)
 	}
-	res, err := c.post(ctx, body)
+	res, tok, err := c.post(ctx, body)
+	if err == nil && res.StatusCode == http.StatusUnauthorized && tok != "" {
+		io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
+		res.Body.Close()
+		fresh, rerr := mcpauth.Renew(ctx, c.s.Name, tok)
+		if rerr != nil {
+			return nil, renewHealth(rerr, http.StatusUnauthorized)
+		}
+		c.mu.Lock()
+		if c.tok == tok {
+			c.tok = fresh
+			c.hdr.Set("Authorization", "Bearer "+fresh)
+		}
+		c.mu.Unlock()
+		res, tok, err = c.post(ctx, body)
+		if err == nil && res.StatusCode == http.StatusUnauthorized && tok == fresh {
+			mcpauth.Rejected(c.s.Name, tok)
+		}
+	}
 	if err != nil {
 		h := netHealth(ctx, err)
 		return nil, &h
 	}
 	defer res.Body.Close()
-	c.mu.Lock()
-	tok, renewed := c.tok, c.renewed
-	c.mu.Unlock()
-	if res.StatusCode == 401 && tok != "" {
-		if renewed {
-			mcpauth.Rejected(c.s.Name, tok)
-		} else {
-			io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
-			fresh, err := mcpauth.Renew(ctx, c.s.Name, tok)
-			if err != nil {
-				return nil, renewHealth(err, 401)
-			}
-			c.mu.Lock()
-			c.renewed, c.tok = true, fresh
-			c.hdr.Set("Authorization", "Bearer "+fresh)
-			c.mu.Unlock()
-			return c.call(ctx, id, body)
-		}
-	}
 	if res.StatusCode == 401 || res.StatusCode == 403 {
 		h := refused(res)
 		return nil, &h
@@ -1562,7 +1563,7 @@ func (c *httpSession) initialize(ctx context.Context) *ServerHealth {
 	}
 	c.mu.Unlock()
 	stepTo(ctx, "notifications/initialized")
-	if res, err := c.post(ctx, initializedNote); err == nil {
+	if res, _, err := c.post(ctx, initializedNote); err == nil {
 		io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
 		res.Body.Close()
 	} else if ctx.Err() != nil {

@@ -56,6 +56,7 @@ When a sign-in uses the user's own OAuth app and neither the resource nor its 40
 
 ## Constraints and failure behavior
 
+- [`httpSession.call`](../../internal/library/mcp_check.go) handles a 401 for the token the request sent. Calls sharing a session can retry once with the same renewed token. A 401 on a retry marks the sign-in expired only if the server refused that renewed token and it is still current ([`TestHubLate401KeepsRenewedSignIn`](../../internal/library/mcp_check_signin_test.go), #8588).
 - Off means off: no tool is listed, a call says the router is off, and no server is started (`TestHubMCPOff`, `TestHubToolsAndCalls`).
 - magpie takes out only the `magpie` entry it wrote (`Applied.MCP`). An entry called magpie of the agent's own, or a Library server called magpie, keeps every server's own entry for that agent, said on the page.
 - A tool turned off in the Library is neither listed nor run, for every agent, including those that have no setting of their own for it.

@@ -209,7 +209,7 @@ func TestListingAgainWhileACallIsSent(t *testing.T) {
 		"name": "t1", "arguments": map[string]any{"region": "eu"},
 		"_meta": map[string]any{"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}})
 	for range 300 {
-		res, err := c.post(t.Context(), body)
+		res, _, err := c.post(t.Context(), body)
 		if err != nil {
 			t.Fatal(err)
 		}

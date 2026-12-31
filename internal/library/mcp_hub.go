@@ -1733,11 +1733,6 @@ func (h *httpConn) ask(ctx context.Context, method string, params any) (*rpcMsg,
 			continue
 		}
 		if bad == nil {
-			// a token renewed and taken is one to renew again next time
-			// it runs out
-			h.c.mu.Lock()
-			h.c.renewed = false
-			h.c.mu.Unlock()
 			return m, nil
 		}
 		// a session the server no longer knows (it restarted) is opened
